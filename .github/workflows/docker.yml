@@ -6,7 +6,7 @@ on:
     paths:
       - Dockerfile
       - entrypoint.sh
-      - Caddyfile.tpl
+      - token-bridge.js
       - docker-compose.yml
       - .github/workflows/docker.yml
   schedule:
@@ -61,7 +61,7 @@ jobs:
             echo "should_build=true" >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          if docker manifest inspect "ghcr.io/cjjia/dsh-docker:$DSH_VERSION" >/dev/null 2>&1; then
+          if docker manifest inspect "ghcr.io/cjjia/dsh-tailscale-docker:$DSH_VERSION" >/dev/null 2>&1; then
             echo "dsh $DSH_VERSION 的镜像已发布，上游无新版本，跳过构建。"
             echo "dsh $DSH_VERSION 已发布，跳过本次定时构建。" >> "$GITHUB_STEP_SUMMARY"
             echo "should_build=false" >> "$GITHUB_OUTPUT"
@@ -77,7 +77,7 @@ jobs:
         if: steps.gate.outputs.should_build == 'true'
         id: meta
         with:
-          images: ghcr.io/cjjia/dsh-docker
+          images: ghcr.io/cjjia/dsh-tailscale-docker
           tags: |
             type=raw,value=latest,enable={{is_default_branch}}
             type=raw,value=${{ steps.dsh.outputs.version }}
@@ -116,13 +116,14 @@ jobs:
 
       - name: Pull and run the published image
         run: |
-          docker pull ghcr.io/cjjia/dsh-docker:latest
+          docker pull ghcr.io/cjjia/dsh-tailscale-docker:latest
           # 冒烟测试是一次性容器、不挂卷；entrypoint 的持久化自检默认会
           # 以 78 拒绝启动无卷容器，这里用它预留的临时放行开关。
           # （持久化行为本身由 persistence-test 单独验证。）
           docker run -d --name dsh-test -p 13080:8030 \
             -e DSH_ALLOW_UNPERSISTED=1 \
-            ghcr.io/cjjia/dsh-docker:latest
+            -e BRIDGE_BIND=0.0.0.0 \
+            ghcr.io/cjjia/dsh-tailscale-docker:latest
           # 等容器就绪（最多 90 秒）
           for i in $(seq 1 45); do
             code=$(curl -s -o /dev/null -w "%{http_code}" --max-time 2 http://127.0.0.1:13080/ || true)
@@ -135,17 +136,22 @@ jobs:
             exit 1
           fi
           docker exec dsh-test dsh --version
-          docker exec dsh-test caddy version
+          docker exec dsh-test tailscale version
+          docker exec dsh-test node --check /usr/local/bin/token-bridge.js
+          # 没填 auth key 时应明确日志说明 Tailscale 未启动，而不是假装能访问
+          docker logs dsh-test > /tmp/smoke.log 2>&1
+          grep -q 'TS_AUTHKEY 未填写' /tmp/smoke.log \
+            || { echo "expected TS_AUTHKEY warning in logs"; cat /tmp/smoke.log; exit 1; }
           docker exec dsh-test curl --version | head -1
 
       - name: Check the auto-redirect
         run: |
           # 1) 无 token 访问桥接 -> 302，且 Location 是带 token 的绝对 URL
           LOC=$(curl -s -o /dev/null -D- --max-time 5 \
-            -H "X-Forwarded-Proto: https" -H "Host: dsh.example.com" \
+            -H "X-Forwarded-Proto: https" -H "Host: dsh.example.ts.net" \
             http://127.0.0.1:13080/ | grep -i '^location:' | tr -d '\r')
           echo "Location: $LOC"
-          echo "$LOC" | grep -q 'https://dsh.example.com/?token=' \
+          echo "$LOC" | grep -q 'https://dsh.example.ts.net/?token=' \
             || { echo "expected absolute redirect with token, got: $LOC"; exit 1; }
 
           # 2) dsh 自身无 token 仍返回 401（容器内部）
@@ -155,19 +161,40 @@ jobs:
           # 3) 完整闭环：带 token 请求应 303 并下发 cookie
           TOKEN=$(echo "$LOC" | sed -E 's/.*token=([A-Za-z0-9_-]+).*/\1/')
           CODE=$(curl -s -o /dev/null -D /tmp/h.txt -c /tmp/c.txt -w "%{http_code}" --max-time 5 \
-            -H "Host: dsh.example.com" "http://127.0.0.1:13080/?token=$TOKEN")
+            -H "Host: dsh.example.ts.net" "http://127.0.0.1:13080/?token=$TOKEN")
           [ "$CODE" = "303" ] || { echo "expected 303 from token exchange, got $CODE"; exit 1; }
           grep -qi 'set-cookie:.*dsh-auth' /tmp/h.txt \
             || { echo "expected dsh-auth cookie, got:"; cat /tmp/h.txt; exit 1; }
 
           # 4) 带 cookie 应能拿到应用页面（不再跳转）
           CODE=$(curl -s -o /tmp/page.html -w "%{http_code}" --max-time 5 \
-            -H "Host: dsh.example.com" -b /tmp/c.txt http://127.0.0.1:13080/)
+            -H "Host: dsh.example.ts.net" -b /tmp/c.txt http://127.0.0.1:13080/)
           [ "$CODE" = "200" ] || { echo "expected 200 with cookie, got $CODE"; exit 1; }
           grep -q '<title>' /tmp/page.html \
             || { echo "expected HTML page with title, got:"; head -c 300 /tmp/page.html; exit 1; }
 
           echo "smoke test passed"
+
+      - name: Check that a bogus auth key fails loudly
+        run: |
+          # 用一个格式正确但不存在的 auth key 启动：tailscaled 应该起来、
+          # 登录应该失败、entrypoint 应该以非零码退出并在日志里说明原因。
+          # 这样用户填错 key 时看到的是明确报错，而不是一个打不开的地址。
+          docker run -d --name dsh-badkey \
+            -e DSH_ALLOW_UNPERSISTED=1 \
+            -e TS_AUTHKEY=tskey-auth-0000000000000000-00000000000000000000000000000000 \
+            -e TS_TIMEOUT=30 \
+            ghcr.io/cjjia/dsh-tailscale-docker:latest
+          code=$(timeout 180 docker wait dsh-badkey || echo timeout)
+          echo "exit code: $code"
+          docker logs dsh-badkey > /tmp/badkey.log 2>&1 || true
+          tail -30 /tmp/badkey.log
+          [ "$code" != "0" ] && [ "$code" != "timeout" ] \
+            || { echo "expected non-zero exit with bogus auth key, got $code"; exit 1; }
+          grep -q 'tailscale up 失败' /tmp/badkey.log \
+            || { echo "expected tailscale up failure in logs"; exit 1; }
+          docker rm -f dsh-badkey >/dev/null
+          echo "bogus auth key test passed"
 
   persistence-test:
     # 数据持久化回归测试。这套挂载方案出过两次真实事故（只挂 .dsh 导致
@@ -183,12 +210,12 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: 写入数据后重建容器，确认三处挂载都还在
+      - name: 写入数据后重建容器，确认四处挂载都还在
         run: |
           set -euo pipefail
-          IMG=ghcr.io/cjjia/dsh-docker:latest
+          IMG=ghcr.io/cjjia/dsh-tailscale-docker:latest
           docker pull "$IMG"
-          mkdir -p t/data t/home t/workspace
+          mkdir -p t/data t/home t/workspace t/tailscale
 
           # 不映射端口：这里只验持久化，不验 HTTP，避免和 smoke-test 抢端口。
           start() {  # $1=容器名 $2=normal|reversed
@@ -197,6 +224,7 @@ jobs:
                 -v "$PWD/t/home:/root" \
                 -v "$PWD/t/data:/root/.dsh" \
                 -v "$PWD/t/workspace:/workspace" \
+                -v "$PWD/t/tailscale:/var/lib/tailscale" \
                 "$IMG"
             else
               # 故意写反：/root 在后，会把 .dsh 覆盖掉
@@ -204,6 +232,7 @@ jobs:
                 -v "$PWD/t/data:/root/.dsh" \
                 -v "$PWD/t/home:/root" \
                 -v "$PWD/t/workspace:/workspace" \
+                -v "$PWD/t/tailscale:/var/lib/tailscale" \
                 "$IMG"
             fi
           }
@@ -218,6 +247,7 @@ jobs:
             echo workdir-marker > /root/ydydn/.marker
             echo ws-marker > /workspace/.marker
             echo key-marker > /root/.ssh/id_ed25519
+            echo ts-marker > /var/lib/tailscale/.marker
           '
           docker rm -f p1 >/dev/null
 
@@ -228,6 +258,7 @@ jobs:
                    /root/.dsh/sessions/.marker \
                    /root/ydydn/.marker \
                    /workspace/.marker \
+                   /var/lib/tailscale/.marker \
                    /root/.ssh/id_ed25519; do
             docker exec p2 test -f "$f" \
               || { echo "数据丢失：$f 不见了"; docker logs p2; exit 1; }

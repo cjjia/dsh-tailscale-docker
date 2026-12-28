@@ -1,66 +1,75 @@
-# dsh-Docker
+# dsh-tailscale-docker
 
 把 [DeepSeek Harness](https://github.com/deepseek-ai)（`dsh`）打包成单个 Docker 镜像，
-**自动处理 launch token**，让你用域名直接访问、完全不用管 token。
-
-域名和 HTTPS 证书都在容器外由你自己已有的 Caddy / nginx 负责 —— 容器只暴露一个
-普通 HTTP 端口，把它反代过去就行。
+内置 [Tailscale](https://tailscale.com/)。**在 compose 里填一个 auth key，运行容器，
+在 tailnet 里打开 ts.net 地址就能用**——不需要绑域名、不需要配证书、
+不需要映射端口，也完全不用管 dsh 的 launch token。
 
 ```
-浏览器
-  │  https://dsh.example.com
+浏览器（tailnet 内任意设备：电脑 / 手机 / 平板）
+  │  https://dsh.<你的tailnet>.ts.net
   ▼
-宿主机 Caddy / nginx          ← 绑定域名、申请证书、终止 TLS（你来配）
+Tailscale Serve（容器内，自动签发证书、终止 TLS，只在 tailnet 内可达）
   │  http://127.0.0.1:8030
   ▼
-dsh-Docker 容器
-  ├── Caddy   :8030           ← 自动 token 跳转（无感登录）
-  └── dsh     :3080 (loopback)
+dsh-tailscale-docker 容器
+  ├── tailscaled   ← 用 TS_AUTHKEY 注册成 tailnet 节点
+  ├── token 桥接   :8030 (loopback，自动 token 跳转)
+  └── dsh          :3080 (loopback)
 ```
 
-## 为什么需要它
-
-`dsh web` 每次启动都会生成一个一次性的 launch token，并要求用
-`http://host:port/?token=...` 访问才能拿到登录 cookie。这在本地用没什么问题，
-但一旦挂到域名后面就很别扭：token 每次重启都变，你还得去容器日志里翻。
-
-这个镜像把这一步自动化了：
-
-1. 启动 `dsh`，从它的启动日志里读出当次的 launch token
-2. 生成一段 Caddy 配置，监听 `8030`
-3. 访问者打开 `https://你的域名/` 时，容器发现请求没有 token，就 `302` 跳到
-   `https://你的域名/?token=<当次token>`
-4. `dsh` 校验通过，下发 30 天有效的登录 cookie，再 `303` 回到干净的 `/`
-5. 之后浏览器只带 cookie，**再也不会看到 token**
-
-整个过程对访问者是透明的：输入域名，回车，直接进应用。
+这是 [dsh-Docker](https://github.com/cjjia/dsh-Docker) 的 Tailscale 版本：
+旧版在容器里集成 Caddy，靠宿主机反代 + 自有域名访问；
+这一版去掉 Caddy 和域名，入口换成 Tailscale 内网的 ts.net 地址。
 
 ## 快速开始
+
+### 0. 前提（每个 tailnet 只做一次）
+
+1. 在 [Tailscale 管理后台](https://login.tailscale.com/admin/dns) 的 DNS 页，
+   开启 **MagicDNS**，并在 **HTTPS Certificates** 处点 Enable。
+   （没开 HTTPS 证书也能先用 `http://` 地址进，见下面故障排查。）
+2. 在 [Keys 页](https://login.tailscale.com/admin/settings/keys) 生成一个
+   **auth key**（`tskey-auth-...`）。建议勾选 **Reusable**（可复用）；
+   **不要**勾 Ephemeral（临时节点），否则节点离线会被自动删除；
+   如果你的 tailnet 开了设备审批，记得勾 **Pre-approved**。
 
 ### 1. 用预构建镜像
 
 ```bash
 mkdir dsh && cd dsh
-curl -fsSLO https://raw.githubusercontent.com/cjjia/dsh-Docker/main/docker-compose.yml
+curl -fsSLO https://raw.githubusercontent.com/cjjia/dsh-tailscale-docker/main/docker-compose.yml
+# 编辑 docker-compose.yml，只改一处：TS_AUTHKEY 填上你的 tskey-auth-...
 docker compose up -d
+docker compose logs -f   # 日志里会打印确切的访问地址
 ```
 
-容器起来后，本机 `http://127.0.0.1:8030/` 就应该会跳转并进入应用。
+容器起来后，在任意一台已加入 tailnet 的设备上打开：
+
+```
+https://dsh.<你的tailnet>.ts.net/
+```
+
+直接进应用，不会看到 token。`dsh` 是默认节点名（`TS_HOSTNAME` 可改），
+名字被占用时 Tailscale 会自动加 `-1`、`-2`，以日志打印的地址为准。
 
 ### 2. 或者自己构建
 
 ```bash
-git clone https://github.com/cjjia/dsh-Docker.git
-cd dsh-Docker
-docker build -t dsh-docker .
-docker run -d --name dsh -p 8030:8030 \
+git clone https://github.com/cjjia/dsh-tailscale-docker.git
+cd dsh-tailscale-docker
+docker build -t dsh-tailscale-docker .
+docker run -d --name dsh-tailscale --restart unless-stopped \
+  -e TS_AUTHKEY=tskey-auth-... \
   -v "$PWD/home:/root" \
   -v "$PWD/data:/root/.dsh" \
   -v "$PWD/workspace:/workspace" \
-  dsh-docker
+  -v "$PWD/tailscale:/var/lib/tailscale" \
+  dsh-tailscale-docker
 ```
 
-> **三条 `-v` 都要带上。** 少挂一条，重建容器就会丢东西 —— 原因见
+> **四条 `-v` 都要带上。** 少挂一条，重建容器就会丢东西——`tailscale`
+> 那条丢的是节点身份（名字会变成 `dsh-1`、`dsh-2`...），其余三条见
 > [为什么整体挂载 /root](#为什么整体挂载-root)。
 
 > **关于挂载顺序：** 常见说法是"Docker 按声明顺序挂载、后挂的覆盖先挂的，所以
@@ -70,65 +79,24 @@ docker run -d --name dsh -p 8030:8030 \
 > 的挂载 ID，说明它是挂在 `/root` **里面**的，没有被遮住。这里仍然建议把
 > `home` 写在前面，纯粹是为了让读的人一眼看出层级。
 
-## 在宿主机上绑定域名
+## 为什么不用管 token
 
-容器不碰 TLS，你只需要把域名反代到容器的 `8030` 端口。
+`dsh web` 每次启动都会生成一个一次性的 launch token，并要求用
+`http://host:port/?token=...` 访问才能拿到登录 cookie。挂在域名或
+ts.net 地址后面时，token 每次重启都变，还得去容器日志里翻。
 
-### Caddy（推荐，自动申请证书）
+这个镜像把这一步自动化了：
 
-```caddyfile
-dsh.example.com {
-    reverse_proxy 127.0.0.1:8030
-}
-```
+1. 启动 `dsh`，从它的启动日志里读出当次的 launch token
+2. 启动一个只绑 loopback 的 token 桥接（Node 实现，`token-bridge.js`）
+3. Tailscale Serve 把 `https://dsh.<tailnet>.ts.net` 转发到桥接
+4. 访问者打开 ts.net 地址时，桥接发现请求没有 token，就 `302` 跳到
+   带 token 的地址，`dsh` 下发 30 天有效的登录 cookie，再 `303` 回干净的 `/`
+5. 之后浏览器只带 cookie，**再也不会看到 token**
 
-就这两行。Caddy 会自动申请 Let's Encrypt 证书、自动续期、自动把 HTTP 跳到 HTTPS。
-
-> **不要**手动写 `header_up Host {host}`。Caddy 的 `{host}` 会丢掉非标准端口，
-> 而默认的 `reverse_proxy` 已经会透传原始 `Host`（含端口），不需要额外配置。
-
-### nginx
-
-```nginx
-server {
-    listen 443 ssl http2;
-    server_name dsh.example.com;
-
-    ssl_certificate     /etc/letsencrypt/live/dsh.example.com/fullchain.pem;
-    ssl_certificate_key /etc/letsencrypt/live/dsh.example.com/privkey.pem;
-
-    location / {
-        proxy_pass http://127.0.0.1:8030;
-        proxy_http_version 1.1;
-
-        # 用 $http_host 而不是 $host —— $host 会丢掉非标准端口。
-        proxy_set_header Host $http_host;
-        proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
-
-        # dsh 的终端/实时输出需要 WebSocket。
-        proxy_set_header Upgrade $http_upgrade;
-        proxy_set_header Connection "upgrade";
-        proxy_read_timeout 3600s;
-    }
-}
-```
-
-### 用别的端口
-
-容器默认用 `8030`。想换端口，直接改 `docker-compose.yml` 里的 `BRIDGE_PORT`
-（以及 `ports` 那一行），然后重建容器：
-
-```yaml
-    environment:
-      BRIDGE_PORT: 8080
-    ports:
-      - "8080:8080"
-```
-
-```bash
-docker compose up -d
-```
+桥接转发时还会把 `Host` 改写为 `127.0.0.1` 并删除 `Origin`/`Referer`，
+这样 dsh 的 `/api` 浏览器信任校验才会放行——ts.net 域名是什么都不影响，
+所以**不需要在容器里配置任何域名**。
 
 ## 配置
 
@@ -137,11 +105,14 @@ docker compose up -d
 
 | 变量 | 当前值 | 说明 |
 |---|---|---|
-| `BRIDGE_PORT` | `8030` | 对外暴露的端口，宿主机反代到这里 |
-| `BRIDGE_BIND` | `0.0.0.0` | 容器内监听地址 |
-| `DSH_PORT` | `3080` | dsh 自身端口（dsh 的默认端口），只在容器内 loopback 监听 |
+| `TS_AUTHKEY` | `tskey-auth-REPLACE-ME` | **唯一必填项**，你的 Tailscale auth key |
+| `TS_HOSTNAME` | `dsh` | 节点名，决定 `https://<TS_HOSTNAME>.<tailnet>.ts.net/` |
+| `TS_USERSPACE` | `true` | userspace networking（免 TUN、免 NET_ADMIN）；改 `false` 用内核模式 |
+| `TS_EXTRA_ARGS` | （空） | 透传给 `tailscale up`，如 `--advertise-tags=tag:dsh` |
 | `TZ` | `Asia/Shanghai` | 容器时区 |
 | `DSH_HOME` | `/root/.dsh` | dsh 的配置与会话目录 |
+| `DSH_PORT` | `3080` | dsh 自身端口，只在容器内 loopback 监听 |
+| `BRIDGE_PORT` | `8030` | token 桥接端口，只在容器内 loopback 监听 |
 | `DSH_ALLOW_UNPERSISTED` | `0` | 持久化自检不通过时是否仍然启动（仅临时试跑用） |
 
 数据持久化在以下目录：
@@ -151,8 +122,13 @@ docker compose up -d
 | `./home` | `/root` | 整个 home：任意工作目录、SSH 密钥等 |
 | `./data` | `/root/.dsh` | dsh home：会话、凭证、profile、插件 |
 | `./workspace` | `/workspace` | dsh 的工作目录 |
+| `./tailscale` | `/var/lib/tailscale` | Tailscale 节点身份，保住 ts.net 名字不变 |
 
-### 为什么整体挂载 `/root`
+auth key 只在**首次注册**时用得上：节点身份保存在 `./tailscale` 里，
+之后重建容器会直接用保存的身份连上，不再重复登录。所以 key 过期或
+被撤销不影响已注册的节点；只有 `./tailscale` 被删时才需要新的 key。
+
+### 为什么整体挂载 /root
 
 容器只把少数路径挂到持久卷上，其余都在**容器可写层**——`docker compose up -d`
 （升级）重建容器时会全部丢弃。
@@ -179,27 +155,43 @@ docker compose up -d
 ```bash
 mkdir -p home
 docker run --rm -v "$PWD/home:/out" --entrypoint sh \
-  ghcr.io/cjjia/dsh-docker:latest -c "cp -a /root/. /out/"
+  ghcr.io/cjjia/dsh-tailscale-docker:latest -c "cp -a /root/. /out/"
 rm -rf home/.dsh   # 真实 dsh home 由 ./data 单独挂载
 ```
 
 不初始化也能正常跑——`./home` 为空时，容器照样启动，
 只是没有那两三个 shell 配置文件。
 
+### 内核模式（可选）
+
+默认的 userspace networking 不需要任何特权，Serve 转发照常工作，
+在 NAS、LXC、Docker Desktop 这类拿不到 TUN 设备的环境里也能跑。
+代价是容器内程序不能主动连接 tailnet 里的其它设备（dsh 不需要）。
+
+确实需要内核模式（比如想让 dsh 里跑的工具直连 tailnet 设备），
+把 `TS_USERSPACE` 改成 `false`，并放开 compose 里 `devices` /
+`cap_add` 的注释行。拿不到 `/dev/net/tun` 时 entrypoint 会自动
+回退到 userspace 并在日志里说明，不会直接起不来。
+
+## 从 dsh-Docker 迁移
+
+数据目录完全兼容，`home` / `data` / `workspace` 三个目录原样保留即可：
+
+1. 停掉旧容器，宿主机上的域名反代（Caddy/nginx）可以撤掉了
+2. 用新版 `docker-compose.yml`，填上 `TS_AUTHKEY`
+3. `docker compose up -d`，之后用 ts.net 地址访问
+
+会话、凭证、工作目录都在原来的卷里，不会丢。
+
 ## 升级与数据安全
 
 升级镜像本身只需要两步，但**先备份**是个好习惯：
 
 ```bash
-./backup.sh                 # 打包 data / home / workspace 到 ./backups/
+./backup.sh                 # 打包 data / home / workspace / tailscale 到 ./backups/
 docker compose pull
 docker compose up -d
 ```
-
-> **从旧版端口布局升级注意：** 本镜像的桥接端口已从 `3080` 改为 `8030`，
-> dsh 自身回到它的默认端口 `3080`。旧 `docker-compose.yml` 里写死的
-> `BRIDGE_PORT` / `DSH_PORT` 和端口映射要同步改成新值，宿主机反代
-> 目标也要改到 `8030`；只换镜像不改 compose 会继续用旧布局运行。
 
 `backup.sh` 会校验归档、只保留最近 5 份（`DSH_BACKUP_KEEP` 可调），并在结束时
 打印回滚命令。想定时备份就挂个 cron：
@@ -215,9 +207,11 @@ docker compose up -d
 ```
 dsh: 持久化自检：/root 与 /root/.dsh 都是挂载点，数据可持久化
 dsh: 数据概览：会话文件 42 个，附件 7 个，凭证 有
+dsh: Tailscale 已连上：dsh.tail1234.ts.net（100.64.0.5）
+dsh: 就绪：在 tailnet 里打开 https://dsh.tail1234.ts.net/ 即可（不需要 token，不需要域名）
 ```
 
-正常情况就这两行。出问题时它会明确告诉你属于哪一种：
+出问题时它会明确告诉你属于哪一种：
 
 | 情形 | 日志特征 | 后果 |
 |---|---|---|
@@ -225,6 +219,9 @@ dsh: 数据概览：会话文件 42 个，附件 7 个，凭证 有
 | 只挂了 `.dsh`，没挂 `/root` | `/root 不是挂载点` | 工作目录、SSH 密钥重建即丢 |
 | 只挂了 `/root`，没单独挂 `.dsh` | `未单独挂载` | 会话落在 `./home/.dsh`，换 compose 后容易"找不到" |
 | 卷指向了别的目录 | `这是一个全新的 home` | 界面空白，旧数据在宿主旧目录里 |
+| 没填 auth key | `TS_AUTHKEY 未填写` | 只跑本地链路，tailnet 里访问不到 |
+| auth key 填错/过期 | `tailscale up 失败` | 容器退出，看日志换 key |
+| 没挂 tailscale 卷 | `节点身份不会持久化` | 重建后注册成新节点，名字变 `dsh-1` |
 
 只有"一个卷都没挂"会 **中止启动**（退出码 78）——那种情况必然丢数据，没法装看不见。
 其余只告警不拦。真要跑一次性实例，设 `DSH_ALLOW_UNPERSISTED=1` 放行。
@@ -235,75 +232,117 @@ dsh: 数据概览：会话文件 42 个，附件 7 个，凭证 有
 > 这是唯一无法在容器内自动判断的情况 —— 容器只能看见挂进来的那个目录，
 > 看不见宿主上还有什么。
 
+## 故障排查
+
+**打开 ts.net 地址没反应 / 域名解析不了**
+先确认访问的设备本身已加入同一个 tailnet 且 Tailscale 处于连接状态；
+再看容器日志里打印的地址是不是你打开的那个（名字被占用时会有 `-1` 后缀）。
+进容器可以看节点状态：
+
+```bash
+docker exec dsh-tailscale tailscale status
+docker exec dsh-tailscale tailscale serve status
+```
+
+**https:// 打不开，但 http:// 可以**
+tailnet 还没开启 HTTPS certificates。到管理后台 DNS 页开启 MagicDNS
+和 HTTPS Certificates，然后重启容器。容器同时开了 HTTP 80 入口作为兜底，
+所以证书没开之前 `http://dsh.<tailnet>.ts.net/` 照样能进——
+流量全程在 WireGuard 隧道里，不经过公网。
+
+**日志说节点等待人工批准**
+你的 tailnet 开了设备审批。去管理后台 Machines 页批准这个设备，
+或者换一个勾了 Pre-approved 的 auth key。
+
+**名字变成了 dsh-1 / dsh-2**
+`./tailscale` 卷没挂上或被删了，容器注册成了新节点。确认 compose 里
+有 `./tailscale:/var/lib/tailscale` 这一行；后台 Machines 页里把旧的
+离线节点删掉，名字就能释放出来，下次重建会拿回 `dsh`。
+
+**换了个 tailnet / 想重新注册**
+停容器，删掉 `./tailscale` 目录，换上新 tailnet 的 auth key，再启动。
+
 ## 镜像
 
 预构建镜像发布在 GitHub Container Registry：
 
 ```
-ghcr.io/cjjia/dsh-docker:latest
+ghcr.io/cjjia/dsh-tailscale-docker:latest
 ```
 
 **镜像版本与 dsh 版本同步**：镜像里装的是哪个版本的 dsh，镜像标签就是
-哪个版本（例如 dsh 0.3.0-rc.1 对应 `ghcr.io/cjjia/dsh-docker:0.3.0-rc.1`，
+哪个版本（例如 dsh 0.3.0-rc.1 对应 `ghcr.io/cjjia/dsh-tailscale-docker:0.3.0-rc.1`，
 不带 `v` 前缀）。构建时先从 npm 解析 `next` 通道的当前版本，再按这个
-确切版本安装和打标签，所以标签和镜像内容不会对不上。每天自动检查
-上游版本，dsh 发了新版才构建发布，`latest` 和新的版本标签一起更新；
-没有新版就跳过，不会重复构建同一个版本。
+确切版本安装和打标签，所以标签和镜像内容不会对不上。每天 01:37 UTC
+（北京时间 09:37）自动检查上游版本，dsh 发了新版才从零重建（不带缓存）
+并发布，`latest` 和新的版本标签一起更新；没有新版就跳过，
+不会重复构建同一个版本。
 
 除了 `latest` 和 dsh 版本标签，每次发布还有 `sha-<commit>` 和日期标签。
 生产环境建议钉 dsh 版本、不用 `latest`，这样升级是有意识的操作，
 而且随时能退回上一版：
 
 ```yaml
-    image: ghcr.io/cjjia/dsh-docker:0.3.0-rc.1
+    image: ghcr.io/cjjia/dsh-tailscale-docker:0.3.0-rc.1
 ```
 
 镜像里带了构建信息，升级出问题时先对一下号：
 
 ```bash
 docker inspect --format '{{index .Config.Labels "org.opencontainers.image.version"}}' \
-  ghcr.io/cjjia/dsh-docker:0.3.0-rc.1
-docker exec dsh cat /etc/dsh-build-info
+  ghcr.io/cjjia/dsh-tailscale-docker:0.3.0-rc.1
+docker exec dsh-tailscale cat /etc/dsh-build-info
 ```
 
-每天 02:00 UTC（北京时间 10:00）会自动检查一次上游 dsh 版本：有新版
-就从零重建（不带缓存）并发布，没有新版就跳过。每次构建也会打上
-`sha-` 前缀的标签和日期标签。
-
 CI 里包含端到端冒烟测试：拉取镜像、启动容器、验证 `302 → 303 + cookie → 200`
-整条链路；另有一个持久化回归测试，写入数据后重建容器，确认 `data` / `home` /
-`workspace` 三处内容都还在。任何一环不对构建就会失败。
+整条 token 链路，并验证填错 auth key 时容器会明确报错退出；
+另有一个持久化回归测试，写入数据后重建容器，确认 `data` / `home` /
+`workspace` / `tailscale` 四处内容都还在。任何一环不对构建就会失败。
 
 ## 安全说明
 
-- **不要把 `8030` 直接暴露到公网。** 建议在 compose 里把端口映射改成
-  `127.0.0.1:8030:8030`，只让本机的反向代理访问。
-- **launch token 会出现在两个地方**：容器内的 Caddyfile，以及 `docker logs`
-  （entrypoint 需要从 dsh 日志里读它）。它不会长期有效 —— 每次容器重启都会重新生成，
-  且浏览器拿到 cookie 后就不再发送。如果在意，可以关掉反向代理 access log 里的
-  query 记录，并限制谁能读 `docker logs`。
-- **容器内会把转发给 dsh 的 `Host` 改写成 `127.0.0.1`**，并删除 `Origin` /
-  `Referer` 头。这是为了通过 dsh 的 `/api` 浏览器信任校验 —— 副作用是你换任何域名
-  都不用改容器配置。
-- 本仓库不含任何密钥。运行时数据（`data/`、`workspace/`）已被 `.gitignore` 忽略。
+- **入口只有 tailnet。** 宿主机不映射任何端口，dsh 和 token 桥接都只绑
+  容器内 loopback，公网和局域网都连不到。能打开 ts.net 地址的前提是
+  设备在你的 tailnet 里。
+- **tailnet 内等于已登录。** 桥接会自动带上 launch token，所以任何能
+  连到这个节点 443/80 的 tailnet 设备，打开地址就能直接用 dsh，
+  不再有第二道口令。tailnet 里有不完全信任的设备/用户时，用
+  Tailscale ACL 限制谁能访问这个节点（配合 `TS_EXTRA_ARGS=--advertise-tags=tag:dsh`
+  打标签再写 ACL 规则）。
+- **auth key 写在 compose 文件里**，保护好这个文件，不要提交到公开仓库。
+  key 只在首次注册时使用；注册成功后可以去后台把 key 撤销，
+  已注册节点不受影响（但 `./tailscale` 卷丢了就需要新 key 重新注册）。
+- **launch token 会出现在两个地方**：桥接进程的环境变量（`docker inspect`
+  能看到），以及 `docker logs`（entrypoint 需要从 dsh 日志里读它）。
+  它每次容器重启都会重新生成，且浏览器拿到 cookie 后就不再发送。
+  限制谁能碰 Docker 即可。
+- 本仓库不含任何密钥。运行时数据（`data/`、`home/`、`workspace/`、
+  `tailscale/`）已被 `.gitignore` 忽略。
 
 ## 工作方式（实现细节）
 
 想了解为什么这么写，可以看这几个文件：
 
-- `entrypoint.sh` — 启动 dsh、等它就绪、抓 launch token、渲染 Caddyfile、
-  启动桥接、监护两个进程
-- `Caddyfile.tpl` — token 桥接模板，50 行
-- `Dockerfile` — `node:24-trixie` + Caddy 二进制，没有多余依赖
+- `entrypoint.sh` — 持久化自检、启动 dsh、抓 launch token、启动桥接、
+  拉起 tailscaled、用 auth key 注册、配置 Serve、监护三个进程
+- `token-bridge.js` — token 桥接，Node 实现（含 WebSocket 透传），只绑 loopback
+- `Dockerfile` — `node:24-trixie` + 官方 Tailscale 二进制，没有多余依赖
 
-几个踩过的坑，都写在注释里了：
+几个关键决定：
 
-1. **跳转必须是绝对 URL。** 在 `handle_response` 里用相对路径（`/?token=...`），
-   Caddy 会返回一个空的 `200` 而不是 `302`。
-2. **`0.0.0.0:8030` 不能直接当监听地址。** Caddy 会把它当成 Host 匹配器，
-   外部域名就匹配不上了。要用 `:8030` 加 `bind 0.0.0.0`。
-3. **`{http.request.host}` 会丢掉非标准端口。** 用 `{http.request.hostport}`。
-4. **`dsh --host` 只接受具体 IP**，不接受 `0.0.0.0` 这类通配地址。
+1. **为什么还需要 token 桥接。** Tailscale Serve 只能原样转发，
+   不会帮浏览器带 token、也不会改写 Host。直接把 Serve 指向 dsh，
+   无 token 访问吃 401，`/api` 还会因为 Host 是 ts.net 域名被
+   dsh 的信任校验拒绝。所以保留一层桥接，只是从 Caddy 换成了
+   镜像里本来就有的 Node，不再引入额外反代。
+2. **为什么默认 userspace networking。** Serve 在 userspace 模式下
+   照常工作，却不需要 TUN 设备和 NET_ADMIN——"填 key 就能跑"靠的就是这个。
+3. **跳转必须是绝对 URL**，且 scheme 要按浏览器实际用的来
+   （Serve 终止 TLS，桥接靠 `X-Forwarded-Proto` / ts.net 后缀判断 https）。
+4. **auth key 只用一次。** 已有节点身份时 entrypoint 不再重复登录，
+   一次性 key 用过失效也不会把已连上的节点拖死。
+5. **`dsh --host` 只接受具体 IP**，不接受 `0.0.0.0` 这类通配地址，
+   所以 dsh 和桥接都绑 loopback。
 
 ## 许可
 

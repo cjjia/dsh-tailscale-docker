@@ -1,31 +1,53 @@
 services:
   dsh:
     # 生产建议钉版本，别跟 latest 漂移（回滚就是改回上一行的版本号）：
-    #   image: ghcr.io/cjjia/dsh-docker:0.3.0-rc.1（镜像版本 = dsh 版本）
-    image: ghcr.io/cjjia/dsh-docker:latest
+    #   image: ghcr.io/cjjia/dsh-tailscale-docker:0.3.0-rc.1（镜像版本 = dsh 版本）
+    image: ghcr.io/cjjia/dsh-tailscale-docker:latest
     # 想从源码本地构建而不是拉取预构建镜像时，把上面 image 换成：
     # build:
     #   context: .
     #   dockerfile: Dockerfile
-    container_name: dsh
+    container_name: dsh-tailscale
     restart: unless-stopped
     # 变量直接写在文件里，不依赖 .env —— 想改哪个直接改这里。
     environment:
+      # ============================================================
+      # 唯一必填项：把下面换成你的 Tailscale auth key。
+      # 在 https://login.tailscale.com/admin/settings/keys 生成，
+      # 建议勾选 Reusable（可复用）；不要勾 Ephemeral（临时节点），
+      # 否则节点离线后会被自动删除，ts.net 名字也跟着没了。
+      # 如果你的 tailnet 开了设备审批，记得勾 Pre-approved。
+      # 填完这一行，docker compose up -d，然后在 tailnet 里打开
+      # https://dsh.<你的tailnet>.ts.net/ 就能用，不用管 token，
+      # 不用绑域名。日志里也会打印确切地址：docker compose logs
+      # ============================================================
+      TS_AUTHKEY: tskey-auth-REPLACE-ME
+      # 节点在 tailnet 里的名字，决定 ts.net 地址的前半段：
+      # https://<TS_HOSTNAME>.<tailnet>.ts.net/
+      # 名字被占用时 Tailscale 会自动加 -1、-2，以日志打印的为准。
+      TS_HOSTNAME: dsh
+      # Tailscale 网络模式。true = userspace（默认）：不需要 TUN 设备、
+      # 不需要 NET_ADMIN，任何能跑 Docker 的机器都能用，Serve 照常工作。
+      # 改 false 用内核模式时，要同时放开下面 devices / cap_add 的注释。
+      TS_USERSPACE: "true"
       TZ: Asia/Shanghai
       # dsh home 目录（会话与凭证持久化到这里）。
       DSH_HOME: /root/.dsh
-      # 桥接端口：宿主机上的域名反代到这个端口。
-      BRIDGE_PORT: 8030
-      # 桥接监听地址。0.0.0.0 = 容器外可访问。
-      BRIDGE_BIND: 0.0.0.0
       # dsh 自身监听端口（容器内部，只绑 loopback，不对外）。
-      # 用 dsh 的默认端口 3080；访问入口只有上面的 8030 桥接。
       DSH_PORT: 3080
-    ports:
-      # 只暴露桥接端口；dsh 自身端口不对外。
-      # 宿主机反代只走本机回环时，推荐改成：
-      #   - "127.0.0.1:8030:8030"
-      - "8030:8030"
+      # token 桥接端口（容器内部，只绑 loopback，由 Tailscale Serve 转发）。
+      BRIDGE_PORT: 8030
+    # 不映射任何宿主机端口：入口只有 tailnet 里的 ts.net 地址。
+    # 本地调试想直连桥接时可以临时加（注意同时要把 BRIDGE_BIND 设为
+    # 0.0.0.0，且只绑 127.0.0.1，千万不要暴露到局域网/公网）：
+    # ports:
+    #   - "127.0.0.1:8030:8030"
+    # 内核模式（TS_USERSPACE=false）才需要这两项，默认注释掉：
+    # devices:
+    #   - /dev/net/tun:/dev/net/tun
+    # cap_add:
+    #   - NET_ADMIN
+    #   - NET_RAW
     volumes:
       # 整体挂载 /root：你在容器内 /root 下创建的任何目录（工作目录、SSH 密钥
       # 等等）都会持久化到宿主 ./home，重建容器不丢。
@@ -38,13 +60,21 @@ services:
       - ./data:/root/.dsh
       # dsh 的工作目录。
       - ./workspace:/workspace
+      # Tailscale 节点身份：不挂的话重建容器会注册成新节点，
+      # ts.net 名字会变成 dsh-1、dsh-2...，旧节点还要手动去后台删。
+      - ./tailscale:/var/lib/tailscale
     healthcheck:
-      # 桥接无 token 访问 / 应返回 302（说明 dsh 已就绪且自动跳转生效）。
+      # 桥接无 token 访问 / 应返回 302（说明 dsh 已就绪且自动跳转生效）；
+      # 填了 auth key 时，还要求 Tailscale 处于 Running。
       test:
         - CMD-SHELL
         - |
           code=$$(curl -s -o /dev/null -w "%{http_code}" --max-time 3 http://127.0.0.1:8030/ || true)
-          case "$$code" in 302|200) exit 0 ;; *) exit 1 ;; esac
+          case "$$code" in 302|200) ;; *) exit 1 ;; esac
+          case "$$TS_AUTHKEY" in
+            ""|*REPLACE*) exit 0 ;;
+            *) tailscale status --json 2>/dev/null | grep -Eq '"BackendState": *"Running"' ;;
+          esac
       interval: 30s
       timeout: 10s
       retries: 3

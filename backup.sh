@@ -17,13 +17,13 @@ ARCHIVE="$DEST/dsh-$TS.tar.gz"
 
 # 只打包真实存在且非空的目录，缺哪个就跳过，不让备份整体失败。
 ITEMS=()
-for d in data home workspace; do
+for d in data home workspace tailscale; do
   if [ -d "$SRC/$d" ]; then
     ITEMS+=("$d")
   fi
 done
 if [ "${#ITEMS[@]}" -eq 0 ]; then
-  echo "错误：$SRC 下没有 data / home / workspace，这不是 dsh 的部署目录？" >&2
+  echo "错误：$SRC 下没有 data / home / workspace / tailscale，这不是 dsh 的部署目录？" >&2
   exit 1
 fi
 
@@ -31,7 +31,7 @@ mkdir -p "$DEST"
 
 echo "备份源：$SRC"
 echo "包含：  ${ITEMS[*]}"
-command -v docker >/dev/null 2>&1 && docker ps --filter name=dsh --format '运行中容器：{{.Names}} ({{.Image}})' 2>/dev/null || true
+command -v docker >/dev/null 2>&1 && docker ps --filter name=dsh-tailscale --format '运行中容器：{{.Names}} ({{.Image}})' 2>/dev/null || true
 
 # 先写临时文件再改名，中途失败不会留下半个归档冒充备份。
 tar -czf "$ARCHIVE.part" -C "$SRC" "${ITEMS[@]}"
@@ -59,6 +59,6 @@ fi
 echo
 echo "回滚方法："
 echo "  docker compose down"
-echo "  rm -rf data home workspace"
+echo "  rm -rf data home workspace tailscale"
 echo "  tar -xzf $ARCHIVE -C $SRC"
 echo "  docker compose up -d"
