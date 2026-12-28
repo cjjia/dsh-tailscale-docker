@@ -33,6 +33,24 @@ dsh-tailscale-docker 容器
    **auth key**（`tskey-auth-...`）。建议勾选 **Reusable**（可复用）；
    **不要**勾 Ephemeral（临时节点），否则节点离线会被自动删除；
    如果你的 tailnet 开了设备审批，记得勾 **Pre-approved**。
+3. **建议给这个 key 加一个 Tag**（比如 `tag:dsh`）。带 Tag 注册的设备
+   身份是这个 Tag 而不是你的账号，适合容器/服务器这类非个人设备，
+   而且**节点密钥过期会被自动关闭**——不加 Tag 的话，节点默认 180 天后
+   密钥过期，ts.net 地址会突然打不开，还得重新认证。
+   Tag 需要先在管理后台 Access controls 的策略文件里定义 `tagOwners`：
+
+   ```json
+   "tagOwners": {
+     "tag:dsh": ["autogroup:admin"]
+   }
+   ```
+
+   定义好之后，生成 auth key 时在 Tags 处选上 `tag:dsh` 即可，
+   compose 里不用再加任何参数。
+   不想用 Tag 也行：容器注册成功后，去管理后台 Machines 页找到这个
+   设备，在菜单里点 **Disable key expiry**，效果一样。
+   注意：如果你的 ACL 不是默认的"全部放行"，带 Tag 的设备不再匹配
+   按用户写的规则，需要在策略里显式允许访问 `tag:dsh` 的 443/80 端口。
 
 ### 1. 用预构建镜像
 
@@ -261,6 +279,12 @@ tailnet 还没开启 HTTPS certificates。到管理后台 DNS 页开启 MagicDNS
 
 **换了个 tailnet / 想重新注册**
 停容器，删掉 `./tailscale` 目录，换上新 tailnet 的 auth key，再启动。
+
+**用了半年左右突然打不开**
+多半是节点密钥过期了（默认 180 天）。带 Tag 注册的设备不会有这个问题；
+没带 Tag 的，去管理后台 Machines 页对这个设备点 **Disable key expiry**，
+如果已经过期，先按上一条重新注册，或者在后台临时延长密钥后
+在容器里重新认证。预防办法见快速开始里关于 Tag 的说明。
 
 ## 镜像
 
