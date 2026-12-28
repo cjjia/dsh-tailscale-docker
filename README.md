@@ -201,6 +201,40 @@ rm -rf home/.dsh   # 真实 dsh home 由 ./data 单独挂载
 
 会话、凭证、工作目录都在原来的卷里，不会丢。
 
+## 打包迁移到另一台机器
+
+所有持久化目录都在 `docker-compose.yml` 旁边（相对路径），
+整个文件夹打包带走即可，不依赖任何绝对路径：
+
+```
+dsh/
+├── docker-compose.yml   # 含 TS_AUTHKEY
+├── home/                # 容器 /root
+├── data/                # dsh 会话与凭证
+├── workspace/           # dsh 工作目录
+└── tailscale/           # Tailscale 节点身份
+```
+
+```bash
+# 旧机器：先停容器再打包，避免打包到写了一半的文件。
+# 目录里有 root 属主的文件，用 sudo 并保留权限。
+docker compose down
+cd ..
+sudo tar -czf dsh.tar.gz dsh/
+
+# 新机器：解包后直接启动，ts.net 名字和会话都原样保留
+sudo tar -xzf dsh.tar.gz
+cd dsh && docker compose up -d
+```
+
+注意：
+
+- 压缩包里有 auth key 和 Tailscale 节点身份（`tailscale/`），
+  当密钥文件保管，不要公开分享。
+- 同一份 `tailscale/` 不能在两台机器上同时运行——那是同一个
+  节点身份，两边会互相顶掉。迁移时先停旧的，再启新的。
+- 容器内其它路径（日志、临时文件）不持久化，也不需要迁移。
+
 ## 升级与数据安全
 
 升级镜像本身只需要两步，但**先备份**是个好习惯：
